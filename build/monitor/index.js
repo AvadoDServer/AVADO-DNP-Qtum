@@ -17,6 +17,7 @@ const walletfiles = require("./walletfiles");
 const legacywallet = require("./legacywallet");
 const logtail = require("./logtail");
 const stakingsummary = require("./stakingsummary");
+const chainrepair = require("./chainrepair");
 
 const log = (...args) => console.log("[monitor]", ...args);
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
@@ -65,6 +66,7 @@ const NEW_BACKUP_KEY = "newBackupRequired";
 const RESTORE_KEY = "restore";
 const REBUILD_KEY = "rebuild";
 const WALLET_CREATED_KEY = "walletCreatedAt";
+const CHAIN_REPAIR_KEY = "chainRepair";
 
 // Settings the wizard may change, and their allowed values. The first two end
 // up in qtum.conf; changing them restarts Qtum.
@@ -744,6 +746,12 @@ const prepareWalletFilesSafely = () => {
     }
 };
 
+// once the running wallet task is finished (the check waits for no other task)
+const checkChainSoon = () => {
+    chainCheckLogged = false;
+    setTimeout(() => checkChain(), 1000);
+};
+
 const startupTask = async () => {
     setStatus("starting");
     await stopQtum();
@@ -751,6 +759,7 @@ const startupTask = async () => {
     await startQtum();
     await waitForRpc();
     await finishWalletSetup();
+    checkChainSoon();
 };
 
 const restartTask = async () => {
@@ -760,6 +769,7 @@ const restartTask = async () => {
     await startQtum();
     await waitForRpc();
     await finishWalletSetup();
+    checkChainSoon();
 };
 
 // Replace the default wallet with an uploaded backup. The current wallet is
@@ -1259,6 +1269,82 @@ const runRebuild = async (passphrase) => {
 };
 
 // ---------------------------------------------------------------------------
+// Back to the real chain: a node that missed a hard fork has followed a chain
+// nobody else uses, and cannot leave it by itself (see chainrepair.js).
+// ---------------------------------------------------------------------------
+
+// How often a running node is checked (also right after every start)
+const CHAIN_CHECK_MS = 10 * 60 * 1000;
+
+const getChainRepair = () => walletState.get(CHAIN_REPAIR_KEY) || null;
+const updateChainRepair = (changes) => {
+    const repair = Object.assign({}, getChainRepair(), changes);
+    walletState.set(CHAIN_REPAIR_KEY, repair);
+    return repair;
+};
+// One fixed line per step that support can search the logs for
+const logChainRepair = (state, text) => console.log(`QTUM_CHAIN_REPAIR=${state} ${text}`);
+
+// A copy of the loaded wallet, before its transactions change. A wallet that
+// is not loaded (its upgrade failed) already has its copy in BACKUP_DIR.
+const copyWalletBeforeRepair = async () => {
+    if (!(await rpc("listwallets", [], { timeout: 15000 })).includes("")) return null;
+    const dir = path.join(BACKUP_DIR, `${walletfiles.timestamp()}-before-chain-repair`);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const file = path.join(dir, "wallet.dat");
+    await rpc("backupwallet", [file], { wallet: true, timeout: 5 * 60 * 1000 });
+    if (walletfiles.walletFileKind(file) !== "sqlite") throw new Error("the copy of the wallet is not a wallet file");
+    return dir;
+};
+
+// Going back can take long, and the box can be restarted in the middle. That
+// is safe: Qtum keeps how far it got, and the check after the next start goes
+// on from there (the state stays "running" until the wrong chain is gone).
+let checkingChain = false;
+let chainCheckLogged = false; // once per start of the node
+const checkChain = async () => {
+    if (checkingChain || busy || importRunning()) return;
+    checkingChain = true;
+    try {
+        const find = () => chainrepair.findWrongBlock(rpc, process.env.QTUM_MONITOR_TEST_FORKS, Date.now() / 1000);
+        const before = getChainRepair();
+        const resuming = !!before && before.state === "running";
+        let wrong = await find();
+        if (!wrong && !resuming) {
+            if (!chainCheckLogged) log("chain check: nothing to repair");
+            chainCheckLogged = true;
+            return;
+        }
+        if (wrong && before && before.hash === wrong.hash) {
+            updateChainRepair({ state: "running", finishedAt: null, error: null }); // going on, or trying again
+        } else if (wrong) {
+            const walletCopy = await copyWalletBeforeRepair();
+            walletState.set(CHAIN_REPAIR_KEY, {
+                state: "running", height: wrong.height, hash: wrong.hash, date: wrong.date, fromBlock: wrong.tip, walletCopy, startedAt: now(), finishedAt: null, error: null,
+            });
+        }
+        while (wrong) {
+            logChainRepair("running", `block ${wrong.height} (${wrong.hash}) is not on the real Qtum chain; going back from block ${wrong.tip} to ${wrong.height - 1}`);
+            await rpc("invalidateblock", [wrong.hash], { timeout: 0 });
+            const next = await find();
+            if (next && next.hash === wrong.hash) throw new Error(`block ${wrong.height} is still the same`);
+            wrong = next;
+        }
+        updateChainRepair({ state: "done", finishedAt: now(), error: null });
+        logChainRepair("done", `the node is at block ${await rpc("getblockcount", [], { timeout: 15000 })} and downloads the real chain from here`);
+        // Qtum avoids the nodes whose blocks it refused until now: a restart forgets that
+        requestRestart();
+    } catch (err) {
+        const repair = getChainRepair();
+        if (repair && repair.state === "running" && err instanceof RpcError) updateChainRepair({ state: "failed", error: err.message });
+        logChainRepair("not-finished", `${err.message}; it is tried again`);
+    } finally {
+        checkingChain = false;
+    }
+};
+setInterval(checkChain, CHAIN_CHECK_MS);
+
+// ---------------------------------------------------------------------------
 // HTTP API (proxied by nginx at http://qtum.my.ava.do/monitor/)
 // ---------------------------------------------------------------------------
 
@@ -1342,6 +1428,7 @@ server.post("/restartQtum", async (req, res) => {
 server.get("/walletstatus", async (req, res) => {
     const migration = getMigration();
     const rebuild = getRebuild();
+    const chainRepair = getChainRepair();
     let scanning = false;
     if (importRunning()) {
         try {
@@ -1378,6 +1465,14 @@ server.get("/walletstatus", async (req, res) => {
         import: importStatus,
         restore: restoreResult,
         scanning,
+        chainRepair: chainRepair ? {
+            state: chainRepair.state,
+            toBlock: chainRepair.height - 1,
+            fromBlock: chainRepair.fromBlock,
+            date: chainRepair.date,
+            startedAt: chainRepair.startedAt,
+            finishedAt: chainRepair.finishedAt,
+        } : null,
     });
 });
 
