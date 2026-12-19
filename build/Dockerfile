@@ -2,9 +2,9 @@
 # (https://github.com/AvadoDServer/AVADO-Client-UI, src/apps/qtum): the page
 # at qtum.my.ava.do. Exact Node patch tag so a rebuild of this release uses
 # the same toolchain; the UI source is pinned by its release tag below.
-FROM node:20.20.2-bookworm-slim AS ui
+FROM node:24.22.2-bookworm-slim AS ui
 # The AVADO-Client-UI release that carries the Qtum Staking app.
-ARG CLIENT_UI_VERSION=v0.3.0
+ARG CLIENT_UI_VERSION=v0.5.3
 ARG CLIENT_UI_REPO=https://github.com/AvadoDServer/AVADO-Client-UI
 RUN apt-get -y update && apt-get -y install --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
