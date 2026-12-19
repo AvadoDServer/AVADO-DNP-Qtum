@@ -1275,6 +1275,8 @@ const runRebuild = async (passphrase) => {
 
 // How often a running node is checked (also right after every start)
 const CHAIN_CHECK_MS = 10 * 60 * 1000;
+// ... and when Qtum went away in the middle of going back
+const CHAIN_RETRY_MS = 30 * 1000;
 
 const getChainRepair = () => walletState.get(CHAIN_REPAIR_KEY) || null;
 const updateChainRepair = (changes) => {
@@ -1336,7 +1338,10 @@ const checkChain = async () => {
         requestRestart();
     } catch (err) {
         const repair = getChainRepair();
-        if (repair && repair.state === "running" && err instanceof RpcError) updateChainRepair({ state: "failed", error: err.message });
+        if (repair && repair.state === "running") {
+            if (chainrepair.qtumRefused(err)) updateChainRepair({ state: "failed", error: err.message });
+            else setTimeout(checkChain, CHAIN_RETRY_MS);
+        }
         logChainRepair("not-finished", `${err.message}; it is tried again`);
     } finally {
         checkingChain = false;

@@ -59,4 +59,8 @@ const findWrongBlock = async (rpc, testForks, nowSeconds) => {
     return null;
 };
 
-module.exports = { MAINNET_FORKS, STUCK_SECONDS, parseForks, forksFor, findWrongBlock };
+// Did a running Qtum say no? Not when it is stopping (503), starting (-28) or
+// not there: the box restarts or Qtum crashed, and the repair just goes on.
+const qtumRefused = (err) => typeof err.code === "number" && err.code !== 503 && err.code !== -28;
+
+module.exports = { MAINNET_FORKS, STUCK_SECONDS, parseForks, forksFor, findWrongBlock, qtumRefused };

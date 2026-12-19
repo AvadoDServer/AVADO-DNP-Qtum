@@ -61,3 +61,15 @@ test("no answer from the node is an error, not a repair", async () => {
     const odd = node({ blocks: 4616157, time: NOW - 400 * DAY, hashes: {} });
     await assert.rejects(findWrongBlock(odd.rpc, "", NOW), /unexpected block hash/);
 });
+
+test("only an answer of a running Qtum counts as a failed repair", () => {
+    const { qtumRefused } = require("../chainrepair");
+    const error = (message, code) => Object.assign(new Error(message), { code });
+    assert.strictEqual(qtumRefused(error("Block not found", -5)), true);
+    assert.strictEqual(qtumRefused(error("HTTP 500 Work queue depth exceeded", 500)), true);
+    // Qtum stops or starts: the box restarts, or it crashed in the middle
+    assert.strictEqual(qtumRefused(error("HTTP 503 <HTML><HEAD>", 503)), false);
+    assert.strictEqual(qtumRefused(error("Loading block index…", -28)), false);
+    assert.strictEqual(qtumRefused(error("connect ECONNREFUSED 127.0.0.1:3889", "ECONNREFUSED")), false);
+    assert.strictEqual(qtumRefused(new Error("RPC invalidateblock: the connection was lost")), false);
+});

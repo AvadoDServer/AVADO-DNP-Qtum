@@ -37,9 +37,10 @@ until_true() { # seconds, command...
 }
 cli() { local c=$1; shift; docker exec "$c" qtum-cli -regtest -rpcport=3889 -rpcuser=avado -rpcpassword=avado1234 "$@"; }
 plain_node() { # name volume [options]: qtumd alone, without the package around it
+    # (-superstaking as in the package: it adds indexes, without them the package cannot open this data)
     local name=$1 volume=$2; shift 2
     docker run -d $P --name "$name" --network "$ID" -v "$volume:/package/data" --entrypoint qtumd "$IMAGE" \
-        -regtest -datadir=/package/data/qtum -rpcport=3889 -rpcuser=avado -rpcpassword=avado1234 -listen=1 -port=3888 -fallbackfee=0.01 "$@" >/dev/null
+        -regtest -datadir=/package/data/qtum -rpcport=3889 -rpcuser=avado -rpcpassword=avado1234 -listen=1 -port=3888 -fallbackfee=0.01 -superstaking "$@" >/dev/null
     until_true 120 cli "$name" getblockcount || die "$name does not start"
 }
 mine() { # node, blocks, address: in lots, so that no call takes too long
@@ -65,7 +66,7 @@ cli "$ID-w" createwallet "" >/dev/null
 MINE=$(cli "$ID-w" getnewaddress "" legacy)
 mine "$ID-w" $((SPLIT - 1)) "$MINE"
 BALANCE=$(cli "$ID-w" getbalances | jq -c '.mine')
-plain_node "$ID-r" "$ID-real" -staking=0 -mocktime=$OLD -connect="$ID-w"
+plain_node "$ID-r" "$ID-real" -staking=0 -mocktime=$OLD -connect="$ID-w:3888"
 until_true 180 same_tip "$ID-r" "$ID-w" || die "the two nodes do not share a chain"
 cli "$ID-r" createwallet other >/dev/null
 OTHER=$(cli "$ID-r" getnewaddress "" legacy)
@@ -78,6 +79,11 @@ SPLIT_HASH=$(cli "$ID-r" getblockhash $SPLIT)
 WRONG_HASH=$(cli "$ID-w" getblockhash $SPLIT)
 WRONG_TIP=$(cli "$ID-w" getblockcount)
 [ "$SPLIT_HASH" != "$WRONG_HASH" ] || die "the chains did not split"
+# the real node refuses the wrong chain, as every updated node on mainnet does
+# (on regtest both chains follow the rules, so it would take the longer one)
+cli "$ID-r" submitheader "$(cli "$ID-w" getblockheader "$WRONG_HASH" false)" >/dev/null
+cli "$ID-r" invalidateblock "$WRONG_HASH"
+REAL_TIP=$(cli "$ID-r" getbestblockhash)
 docker stop -t 120 "$ID-w" >/dev/null; docker rm "$ID-w" >/dev/null
 echo "ok   split at block $SPLIT: wrong chain up to $WRONG_TIP, real chain up to $(cli "$ID-r" getblockcount)"
 
@@ -88,7 +94,8 @@ package() { # case, source volume, image, [extra qtumd options]: the package on 
     docker run -d $P --name "$name" --network "$ID" -v "$name:/package/data" -e "QTUM_MONITOR_TEST_FORKS=$SPLIT:$SPLIT_HASH" \
         -e "EXTRA_OPTS=-regtest -rpcport=3889 -staking=0 -connect=$ID-r:3888 $*" "$image" >/dev/null
 }
-status() { docker exec "$1" curl -s -m 10 http://127.0.0.1/monitor/walletstatus 2>/dev/null | jq -r "$2" 2>/dev/null; }
+# (the monitor itself: nginx does not start here, it needs the certificate from the internet)
+status() { docker exec "$1" curl -s -m 10 http://127.0.0.1:3000/walletstatus 2>/dev/null | jq -r "$2" 2>/dev/null; }
 is() { [ "$(status "$1" "$2")" = "$3" ]; }
 logs_of() { docker logs "$1" 2>&1 > "$WORK/$1.log" 2>&1 || true; cat "$WORK/$1.log"; }
 bad() { echo "FAIL $1: $2"; logs_of "$ID-$1" | grep -E "monitor|QTUM_" | tail -15; return 1; }
@@ -110,7 +117,8 @@ untouched() { # case, tip: still exactly there after the first check, and after 
     local c=$ID-$1
     until_true 300 checked "$c" 1 || { bad "$1" "the chain was not checked"; return 1; }
     until_true 60 connected "$c" || { bad "$1" "not connected to the real node"; return 1; }
-    [ "$(status "$c" .chainRepair)" = null ] || { bad "$1" "a repair was started"; return 1; }
+    until_true 60 is "$c" '.state + " " + (.chainRepair | tostring)' "ready null" || { bad "$1" "wallet and repair: $(status "$c" '.state, .chainRepair')"; return 1; }
+    ! logs_of "$c" | grep -q "QTUM_CHAIN_REPAIR" || { bad "$1" "a repair was started"; return 1; }
     [ "$(cli "$c" getblockcount)" = "$2" ] || { bad "$1" "block $(cli "$c" getblockcount), expected $2"; return 1; }
 }
 
@@ -127,16 +135,23 @@ case_repair() {
     same_tip "$c" "$ID-r" || { bad repair "left the real chain after a restart"; return 1; }
     echo "ok   repair: a restart changes nothing"
 }
+killed() { logs_of "$1" | grep -q "exited: qtum (terminated by SIGKILL"; }
 going_back() { local b; b=$(cli "$1" getblockcount) && [ "$b" -lt $((WRONG_TIP - $2)) ] && [ "$b" -ge $SPLIT ]; }
 case_interrupted() {
     package interrupted "$ID-wrong" "$IMAGE"; local c=$ID-interrupted at
     until_true 300 going_back "$c" 20 || { bad interrupted "never seen going back (make WRONG_BLOCKS larger)"; return 1; }
-    docker restart -t 180 "$c" >/dev/null
+    docker stop -t 180 "$c" >/dev/null
+    at=$(docker run --rm $P -v "$c:/data:ro" --entrypoint cat "$IMAGE" /data/wallet-state.json | jq -r .chainRepair.state)
+    [ "$at" = running ] || { bad interrupted "stopped in the middle, and the state is '$at'"; return 1; }
+    docker start "$c" >/dev/null
     at=$(docker exec "$c" sh -c 'grep -h "new best=\|UpdateTip" /package/data/qtum/regtest/debug.log | tail -1' | grep -oE 'height=[0-9]+' || true)
     echo "ok   interrupted: container restarted while going back ($at)"
-    if until_true 120 going_back "$c" 60; then
-        docker exec "$c" sh -c 'kill -9 $(pidof qtumd)' && echo "ok   interrupted: qtumd killed while going back"
-    fi
+    until_true 120 going_back "$c" 60 || { bad interrupted "not going on after the restart"; return 1; }
+    docker exec "$c" supervisorctl -c /etc/supervisord/supervisord.conf signal KILL qtum >/dev/null
+    until_true 30 killed "$c" || { bad interrupted "qtumd was not killed"; return 1; }
+    echo "ok   interrupted: qtumd killed while going back"
+    # Qtum comes back by itself, and so does the repair (not only at the next check, 10 minutes later)
+    until_true 120 is "$c" .chainRepair.state done || { bad interrupted "not going on after the kill"; return 1; }
     repaired interrupted || return 1
     [ "$(logs_of "$c" | grep -c "QTUM_CHAIN_REPAIR=running" || true)" -ge 2 ] || { bad interrupted "it was not interrupted"; return 1; }
     echo "ok   interrupted: goes on after it and ends on the real chain, still one wallet copy"
@@ -151,7 +166,7 @@ case_recent() {
     untouched recent $((WRONG_TIP + 1)) && echo "ok   recent: a node with a recent last block is not touched"
 }
 case_right() {
-    plain_node "$ID-c" "$ID-right-src" -staking=0 -connect="$ID-r"
+    plain_node "$ID-c" "$ID-right-src" -staking=0 -connect="$ID-r:3888"
     cli "$ID-c" createwallet "" >/dev/null
     until_true 180 same_tip "$ID-c" "$ID-r" || die "copy of the real chain"
     docker stop -t 120 "$ID-c" >/dev/null
@@ -175,5 +190,6 @@ pids=()
 for t in repair interrupted recent right ${OLD_IMAGE:+old}; do "case_$t" & pids+=($!); done
 failed=0
 for p in "${pids[@]}"; do wait "$p" || failed=1; done
+[ "$(cli "$ID-r" getbestblockhash)" = "$REAL_TIP" ] || { echo "FAIL the real node left the real chain, so the results above prove nothing"; failed=1; }
 [ $failed = 0 ] || { echo "SOME CHECKS FAILED"; exit 1; }
 echo "all checks passed"
